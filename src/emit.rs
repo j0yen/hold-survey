@@ -1,113 +1,167 @@
-//! Output formatting: JSON (default) and table (--format table).
+use humansize::{format_size, BINARY};
+use serde::{Deserialize, Serialize};
 
-use humansize::{BINARY, format_size};
+use crate::dedup::DedupeResult;
+use crate::discover::Repo;
+use crate::locks::LockMap;
+use crate::size::SizeMap;
 
-use crate::{HotPackage, Survey};
-
-/// Emit the survey as a JSON string.
-///
-/// # Errors
-///
-/// Returns an error if serialization fails (should not happen with well-formed data).
-pub fn emit_json(survey: &Survey) -> anyhow::Result<String> {
-    Ok(serde_json::to_string_pretty(survey)?)
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolchainBucketJson {
+    pub toolchain: String,
+    pub sum_dep_bytes: u64,
+    pub estimated_union_bytes: u64,
+    pub estimated_reclaimable_bytes: u64,
+    pub repo_count: usize,
 }
 
-/// Emit a human-readable table summary.
-pub fn emit_table(survey: &Survey) -> String {
-    let mut out = String::new();
-
-    let s = &survey.summary;
-
-    out.push_str("=== hold-survey: Rust dep-build redundancy estimate ===\n\n");
-
-    out.push_str(&format!(
-        "Repos scanned:          {}\n",
-        s.repo_count
-    ));
-    out.push_str(&format!(
-        "Total target/ bytes:    {}\n",
-        format_size(s.total_target_bytes, BINARY)
-    ));
-    out.push_str(&format!(
-        "Sum dep-build bytes:    {}\n",
-        format_size(s.sum_dep_build_bytes, BINARY)
-    ));
-    out.push_str(&format!(
-        "Estimated union bytes:  {}\n",
-        format_size(s.estimated_union_bytes, BINARY)
-    ));
-    out.push_str(&format!(
-        "Estimated reclaimable:  {} (sum → union)\n",
-        format_size(s.estimated_reclaimable_bytes, BINARY)
-    ));
-
-    if let Some(pct) = s.disk_used_pct {
-        out.push_str(&format!("Disk used:              {pct:.0}%\n"));
-    }
-    if let Some(free) = s.disk_free_bytes {
-        out.push_str(&format!(
-            "Disk free:              {}\n",
-            format_size(free, BINARY)
-        ));
-    }
-
-    out.push('\n');
-    out.push_str(&format!("Scanned at:             {}\n", s.scanned_at));
-
-    // Toolchain buckets
-    if !s.toolchain_buckets.is_empty() {
-        out.push_str("\n--- Toolchain buckets ---\n");
-        let mut buckets: Vec<(&String, _)> = s.toolchain_buckets.iter().collect();
-        buckets.sort_by_key(|(k, _)| *k);
-        for (tc, b) in buckets {
-            out.push_str(&format!(
-                "  {tc}: {} repos, sum={}, union={}, reclaimable={}\n",
-                b.repo_count,
-                format_size(b.sum_dep_bytes, BINARY),
-                format_size(b.estimated_union_bytes, BINARY),
-                format_size(b.estimated_reclaimable_bytes, BINARY),
-            ));
-        }
-    }
-
-    // Hot packages
-    if !survey.hot_packages.is_empty() {
-        out.push_str("\n--- Top hot packages (most redundancy) ---\n");
-        out.push_str(&format!(
-            "  {:<30} {:<12} {:>6}  {}\n",
-            "Package", "Version", "Repos", "Est. redundant"
-        ));
-        out.push_str(&format!("  {}\n", "-".repeat(70)));
-        for pkg in survey.hot_packages.iter().take(10) {
-            out.push_str(&format_hot_package(pkg));
-        }
-    }
-
-    if !survey.warnings.is_empty() {
-        out.push_str(&format!("\n--- Warnings ({}) ---\n", survey.warnings.len()));
-        for w in &survey.warnings {
-            out.push_str(&format!("  ! {w}\n"));
-        }
-    }
-
-    out
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HotPackageJson {
+    pub name: String,
+    pub version: String,
+    pub source: Option<String>,
+    pub repo_multiplicity: usize,
+    pub estimated_bytes: u64,
 }
 
-fn format_hot_package(pkg: &HotPackage) -> String {
-    format!(
-        "  {:<30} {:<12} {:>6}  {}\n",
-        truncate(&pkg.name, 30),
-        truncate(&pkg.version, 12),
-        pkg.repo_multiplicity,
-        format_size(pkg.estimated_redundant_bytes, BINARY),
-    )
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RepoJson {
+    pub path: String,
+    pub name: String,
+    pub toolchain: String,
+    pub total_target_bytes: u64,
+    pub dep_build_bytes: u64,
+    pub incremental_bytes: u64,
+    pub package_count: usize,
+    pub warning: Option<String>,
 }
 
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..max]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Summary {
+    pub total_target_bytes: u64,
+    pub sum_dep_build_bytes: u64,
+    pub estimated_union_bytes: u64,
+    pub estimated_reclaimable_bytes: u64,
+    pub repo_count: usize,
+    pub toolchain_buckets: Vec<ToolchainBucketJson>,
+    pub disk_used_pct: Option<f64>,
+    pub disk_free_bytes: Option<u64>,
+    pub scanned_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Report {
+    pub summary: Summary,
+    pub repos: Vec<RepoJson>,
+    pub hot_packages: Vec<HotPackageJson>,
+    pub warnings: Vec<String>,
+}
+
+pub fn build_report(
+    repos: &[Repo],
+    lock_map: &LockMap,
+    size_map: &SizeMap,
+    dedup: &DedupeResult,
+    scanned_at: Option<&str>,
+) -> Report {
+    let mut warnings = Vec::new();
+
+    let repo_jsons: Vec<RepoJson> = repos
+        .iter()
+        .map(|repo| {
+            let size = size_map.get(&repo.path);
+            let lock = lock_map.get(&repo.path);
+            if let Some(l) = lock {
+                if let Some(w) = &l.warning {
+                    warnings.push(w.clone());
+                }
+            }
+            RepoJson {
+                path: repo.path.display().to_string(),
+                name: repo.name.clone(),
+                toolchain: repo.toolchain.clone(),
+                total_target_bytes: size.map(|s| s.total_target_bytes).unwrap_or(0),
+                dep_build_bytes: size.map(|s| s.dep_build_bytes).unwrap_or(0),
+                incremental_bytes: size.map(|s| s.incremental_bytes).unwrap_or(0),
+                package_count: lock.map(|l| l.packages.len()).unwrap_or(0),
+                warning: lock.and_then(|l| l.warning.clone()),
+            }
+        })
+        .collect();
+
+    let hot_packages: Vec<HotPackageJson> = dedup
+        .hot_packages
+        .iter()
+        .take(10)
+        .map(|hp| HotPackageJson {
+            name: hp.package.name.clone(),
+            version: hp.package.version.clone(),
+            source: hp.package.source.clone(),
+            repo_multiplicity: hp.repo_multiplicity,
+            estimated_bytes: hp.estimated_bytes,
+        })
+        .collect();
+
+    let toolchain_buckets = dedup
+        .toolchain_buckets
+        .iter()
+        .map(|b| ToolchainBucketJson {
+            toolchain: b.toolchain.clone(),
+            sum_dep_bytes: b.sum_dep_bytes,
+            estimated_union_bytes: b.estimated_union_bytes,
+            estimated_reclaimable_bytes: b.estimated_reclaimable_bytes,
+            repo_count: b.repo_count,
+        })
+        .collect();
+
+    Report {
+        summary: Summary {
+            total_target_bytes: dedup.total_target_bytes,
+            sum_dep_build_bytes: dedup.sum_dep_build_bytes,
+            estimated_union_bytes: dedup.estimated_union_bytes,
+            estimated_reclaimable_bytes: dedup.estimated_reclaimable_bytes,
+            repo_count: repos.len(),
+            toolchain_buckets,
+            disk_used_pct: dedup.disk_used_pct,
+            disk_free_bytes: dedup.disk_free_bytes,
+            scanned_at: scanned_at.map(|s| s.to_string()),
+        },
+        repos: repo_jsons,
+        hot_packages,
+        warnings,
+    }
+}
+
+pub fn print_table(report: &Report) {
+    let s = &report.summary;
+    println!(
+        "sum {} -> union {} (reclaimable {})",
+        format_size(s.sum_dep_build_bytes, BINARY),
+        format_size(s.estimated_union_bytes, BINARY),
+        format_size(s.estimated_reclaimable_bytes, BINARY),
+    );
+    println!();
+    println!("Top hot packages (by estimated reclaimable bytes):");
+    for (i, pkg) in report.hot_packages.iter().take(10).enumerate() {
+        println!(
+            "  {:2}. {:<40} x{:3} repos  ~{}",
+            i + 1,
+            format!("{}@{}", pkg.name, pkg.version),
+            pkg.repo_multiplicity,
+            format_size(pkg.estimated_bytes, BINARY),
+        );
+    }
+    println!();
+    println!(
+        "Repos: {}  |  Total target: {}",
+        s.repo_count,
+        format_size(s.total_target_bytes, BINARY),
+    );
+    if let (Some(used_pct), Some(free)) = (s.disk_used_pct, s.disk_free_bytes) {
+        println!(
+            "Disk: {:.0}% used, {} free",
+            used_pct,
+            format_size(free, BINARY),
+        );
     }
 }

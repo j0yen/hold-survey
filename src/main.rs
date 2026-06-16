@@ -1,89 +1,64 @@
-//! hold-survey — read-only measurement of Rust dep-build redundancy.
+use anyhow::Result;
+use clap::Parser;
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+mod dedup;
+mod discover;
+mod emit;
+mod locks;
+mod size;
 
-use hold_survey::{SurveyOptions, emit, run_survey};
+#[derive(Parser, Debug)]
+#[command(name = "hold-survey", about = "Measure Cargo dependency duplication across the fleet")]
+struct Cli {
+    /// Root directories to scan (repeatable; default ~/wintermute)
+    #[arg(long, value_name = "DIR")]
+    root: Vec<PathBuf>,
 
-/// Measure Rust dependency-build redundancy across a fleet of repos.
-///
-/// Walks repos under configured roots, parses each Cargo.lock, sizes
-/// each repo's target/ directory, and estimates how many bytes could be
-/// saved by sharing a single build cache. Writes nothing; modifies nothing.
-#[derive(Debug, Parser)]
-#[command(author, version, about, long_about = None)]
-struct Args {
-    /// Root directory to scan. Can be specified multiple times.
-    /// Defaults to ~/wintermute.
-    #[arg(long, short = 'r', value_name = "DIR")]
-    root: Vec<String>,
-
-    /// Output format.
+    /// Output format: json (default) or table
     #[arg(long, default_value = "json")]
-    format: Format,
+    format: String,
 
-    /// Fixed RFC 3339 timestamp to use for scanned_at (for deterministic output).
-    /// Overrides the HOLD_SCANNED_AT environment variable.
-    #[arg(long, value_name = "RFC3339", env = "HOLD_SCANNED_AT")]
+    /// Deterministic timestamp (RFC3339) for reproducible output; also read from HOLD_SCANNED_AT env var
+    #[arg(long, value_name = "RFC3339")]
     scanned_at: Option<String>,
 }
 
-/// Output format for the survey.
-#[derive(Debug, Clone, ValueEnum)]
-enum Format {
-    /// Machine-readable JSON (default).
-    Json,
-    /// Human-readable table.
-    Table,
-}
-
 fn main() -> Result<()> {
-    let args = Args::parse();
+    sigpipe::reset();
 
-    let roots = if args.root.is_empty() {
-        vec!["~/wintermute".to_owned()]
-    } else {
-        args.root
-    };
+    let mut cli = Cli::parse();
 
-    let scanned_at = args
-        .scanned_at
-        .unwrap_or_else(|| {
-            // Best-effort wall-clock; non-deterministic without --scanned-at
-            chrono_now()
-        });
+    // Fall back to env var for scanned_at
+    if cli.scanned_at.is_none() {
+        cli.scanned_at = std::env::var("HOLD_SCANNED_AT").ok();
+    }
 
-    let opts = SurveyOptions {
-        roots,
-        scanned_at,
-        hot_package_limit: 10,
-    };
+    // Default root to ~/wintermute
+    if cli.root.is_empty() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        cli.root.push(PathBuf::from(home).join("wintermute"));
+    }
 
-    let survey = run_survey(&opts).context("survey failed")?;
+    let repos = discover::find_repos(&cli.root)?;
+    let lock_data = locks::parse_all(&repos);
+    let size_data = size::measure_all(&repos);
+    let dedup_result = dedup::compute(&repos, &lock_data, &size_data);
+    let report = emit::build_report(
+        &repos,
+        &lock_data,
+        &size_data,
+        &dedup_result,
+        cli.scanned_at.as_deref(),
+    );
 
-    match args.format {
-        Format::Json => {
-            let json = emit::emit_json(&survey).context("JSON serialization failed")?;
-            println!("{json}");
-        }
-        Format::Table => {
-            let table = emit::emit_table(&survey);
-            print!("{table}");
+    match cli.format.as_str() {
+        "table" => emit::print_table(&report),
+        _ => {
+            let out = serde_json::to_string_pretty(&report)?;
+            println!("{}", out);
         }
     }
 
     Ok(())
-}
-
-/// Return the current UTC time as RFC 3339, without pulling in chrono.
-fn chrono_now() -> String {
-    // Use the system date command for a dependency-free timestamp.
-    // Falls back to a static string if it fails.
-    std::process::Command::new("date")
-        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
 }

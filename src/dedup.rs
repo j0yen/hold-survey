@@ -1,230 +1,179 @@
-//! Deduplication estimate: how many dep-build bytes are redundant across the fleet?
-//!
-//! The estimate works by apportioning each repo's dep-build bytes equally across
-//! its locked packages, then summing per unique (name, version, toolchain) triple.
-//! A package locked in N repos of the same toolchain counts N times toward the sum
-//! but only once toward the union — giving the reclaimable estimate.
-//!
-//! This is an **estimate** (labeled as such in output). An exact measurement
-//! requires a real shared build. The estimate is deterministic and reproducible.
-
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
-use crate::{HotPackage, Repo, RepoReport, Summary, Survey, SurveyOptions, ToolchainBucket};
-use crate::locks::{PkgKey, package_multiplicity};
+use crate::discover::Repo;
+use crate::locks::{LockMap, Package};
+use crate::size::SizeMap;
 
-/// Compute the full survey from the measured repos.
-pub fn compute_survey(repos: &[Repo], opts: &SurveyOptions, warnings: &mut Vec<String>) -> Survey {
-    let pkg_mult = package_multiplicity(repos);
+#[derive(Debug, Clone)]
+pub struct ToolchainBucket {
+    pub toolchain: String,
+    pub sum_dep_bytes: u64,
+    pub estimated_union_bytes: u64,
+    pub estimated_reclaimable_bytes: u64,
+    pub repo_count: usize,
+}
 
-    // Build toolchain → list of repo indices
-    let mut toolchain_repos: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, repo) in repos.iter().enumerate() {
-        toolchain_repos
+#[derive(Debug, Clone)]
+pub struct HotPackage {
+    pub package: Package,
+    pub repo_multiplicity: usize,
+    pub estimated_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DedupeResult {
+    pub total_target_bytes: u64,
+    pub sum_dep_build_bytes: u64,
+    pub estimated_union_bytes: u64,
+    pub estimated_reclaimable_bytes: u64,
+    pub toolchain_buckets: Vec<ToolchainBucket>,
+    pub hot_packages: Vec<HotPackage>,
+    pub disk_used_pct: Option<f64>,
+    pub disk_free_bytes: Option<u64>,
+}
+
+pub fn compute(repos: &[Repo], lock_map: &LockMap, size_map: &SizeMap) -> DedupeResult {
+    let mut by_toolchain: HashMap<String, Vec<&Repo>> = HashMap::new();
+    for repo in repos {
+        by_toolchain
             .entry(repo.toolchain.clone())
             .or_default()
-            .push(i);
+            .push(repo);
     }
 
-    // Per-toolchain bucket computation
-    let mut toolchain_buckets: HashMap<String, ToolchainBucket> = HashMap::new();
-    let mut total_sum_dep: u64 = 0;
-    let mut total_union_dep: u64 = 0;
+    let mut total_target_bytes = 0u64;
+    let mut sum_dep_build_bytes = 0u64;
+    let mut estimated_union_bytes_global = 0u64;
 
-    for (tc, indices) in &toolchain_repos {
-        let tc_repos: Vec<&Repo> = indices.iter().map(|&i| &repos[i]).collect();
-        let (sum, union) = estimate_bucket(&tc_repos);
-        let reclaimable = sum.saturating_sub(union);
-        toolchain_buckets.insert(
-            tc.clone(),
-            ToolchainBucket {
-                repo_count: tc_repos.len(),
-                sum_dep_bytes: sum,
-                estimated_union_bytes: union,
-                estimated_reclaimable_bytes: reclaimable,
-            },
-        );
-        total_sum_dep += sum;
-        total_union_dep += union;
-    }
+    let mut toolchain_buckets = Vec::new();
 
-    let total_reclaimable = total_sum_dep.saturating_sub(total_union_dep);
+    let mut pkg_bytes_global: HashMap<(Package, String), u64> = HashMap::new();
+    let mut pkg_repos_global: HashMap<Package, HashSet<PathBuf>> = HashMap::new();
 
-    let total_target: u64 = repos.iter().map(|r| r.target_bytes).sum();
+    for (toolchain, tc_repos) in &by_toolchain {
+        let mut tc_sum_dep = 0u64;
 
-    // Disk stats (best-effort)
-    let (disk_used_pct, disk_free_bytes) = disk_stats(opts.roots.first().map(String::as_str));
-
-    let summary = Summary {
-        total_target_bytes: total_target,
-        sum_dep_build_bytes: total_sum_dep,
-        estimated_union_bytes: total_union_dep,
-        estimated_reclaimable_bytes: total_reclaimable,
-        repo_count: repos.len(),
-        toolchain_buckets,
-        disk_used_pct,
-        disk_free_bytes,
-        scanned_at: opts.scanned_at.clone(),
-    };
-
-    // Build hot_packages list: packages with multiplicity > 1, ranked by
-    // estimated_redundant_bytes descending.
-    let hot_packages = build_hot_packages(repos, &pkg_mult, &opts);
-
-    let repo_reports: Vec<RepoReport> = repos.iter().map(repo_to_report).collect();
-
-    // Collect warnings from repos
-    for repo in repos {
-        if let Some(w) = &repo.warning {
-            warnings.push(format!("{}: {}", repo.path, w));
-        }
-    }
-
-    Survey {
-        summary,
-        repos: repo_reports,
-        hot_packages,
-        warnings: warnings.clone(),
-    }
-}
-
-/// Estimate (sum_dep_bytes, union_dep_bytes) for a toolchain bucket.
-///
-/// For each repo, we apportion its dep_build_bytes equally across its locked
-/// packages. A package's union cost = its per-repo cost (once). The sum cost
-/// = per-repo cost × number of repos that lock it.
-fn estimate_bucket(repos: &[&Repo]) -> (u64, u64) {
-    // Per-package, sum of apportioned bytes across repos
-    let mut pkg_sum: HashMap<PkgKey, u64> = HashMap::new();
-    // Per-package, the single "canonical" cost (first repo's apportionment)
-    let mut pkg_union: HashMap<PkgKey, u64> = HashMap::new();
-
-    for repo in repos {
-        let n = repo.locked_packages.len();
-        if n == 0 {
-            continue;
-        }
-
-        // Apportion dep_build_bytes equally across locked packages
-        let per_pkg = repo.dep_build_bytes / (n as u64).max(1);
-
-        let mut seen: HashSet<PkgKey> = HashSet::new();
-        for lp in &repo.locked_packages {
-            let key = PkgKey::from(lp);
-            if seen.insert(key.clone()) {
-                *pkg_sum.entry(key.clone()).or_insert(0) += per_pkg;
-                pkg_union.entry(key).or_insert(per_pkg);
+        for repo in tc_repos {
+            if let Some(size) = size_map.get(&repo.path) {
+                total_target_bytes += size.total_target_bytes;
+                tc_sum_dep += size.dep_build_bytes;
+                sum_dep_build_bytes += size.dep_build_bytes;
             }
         }
+
+        let mut pkg_byte_estimate: HashMap<Package, u64> = HashMap::new();
+        for repo in tc_repos {
+            let dep_bytes = size_map
+                .get(&repo.path)
+                .map(|s| s.dep_build_bytes)
+                .unwrap_or(0);
+            let lock = match lock_map.get(&repo.path) {
+                Some(l) => l,
+                None => continue,
+            };
+            let pkg_count = lock.packages.len();
+            if pkg_count == 0 {
+                continue;
+            }
+            let per_pkg = dep_bytes / pkg_count as u64;
+            for pkg in &lock.packages {
+                let est = pkg_byte_estimate.entry(pkg.clone()).or_insert(0);
+                *est = (*est).max(per_pkg);
+
+                pkg_repos_global
+                    .entry(pkg.clone())
+                    .or_default()
+                    .insert(repo.path.clone());
+            }
+        }
+
+        let tc_union: u64 = pkg_byte_estimate.values().sum();
+        let tc_reclaimable = tc_sum_dep.saturating_sub(tc_union);
+        estimated_union_bytes_global += tc_union;
+
+        for (pkg, est) in &pkg_byte_estimate {
+            pkg_bytes_global
+                .entry((pkg.clone(), toolchain.clone()))
+                .or_insert(*est);
+        }
+
+        toolchain_buckets.push(ToolchainBucket {
+            toolchain: toolchain.clone(),
+            sum_dep_bytes: tc_sum_dep,
+            estimated_union_bytes: tc_union,
+            estimated_reclaimable_bytes: tc_reclaimable,
+            repo_count: tc_repos.len(),
+        });
     }
 
-    let sum: u64 = pkg_sum.values().sum();
-    let union: u64 = pkg_union.values().sum();
-    (sum, union)
-}
+    toolchain_buckets.sort_by(|a, b| a.toolchain.cmp(&b.toolchain));
 
-fn build_hot_packages(
-    repos: &[Repo],
-    pkg_mult: &HashMap<PkgKey, usize>,
-    opts: &SurveyOptions,
-) -> Vec<HotPackage> {
-    // Compute per-package estimated redundant bytes = (multiplicity - 1) × per-repo-cost
-    let mut hot: Vec<HotPackage> = pkg_mult
+    let estimated_reclaimable_bytes =
+        sum_dep_build_bytes.saturating_sub(estimated_union_bytes_global);
+
+    let mut hot_packages: Vec<HotPackage> = pkg_repos_global
         .iter()
-        .filter(|(_, &mult)| mult > 1)
-        .map(|(key, &mult)| {
-            // Estimate per-repo cost by summing apportioned bytes across repos that lock this pkg
-            let per_repo_cost = estimate_per_pkg_cost(repos, key);
-            let redundant = per_repo_cost.saturating_mul((mult as u64).saturating_sub(1));
+        .map(|(pkg, repo_set)| {
+            let multiplicity = repo_set.len();
+            let est: u64 = pkg_bytes_global
+                .iter()
+                .filter(|((p, _), _)| p == pkg)
+                .map(|(_, b)| *b)
+                .sum();
             HotPackage {
-                name: key.name.clone(),
-                version: key.version.clone(),
-                repo_multiplicity: mult,
-                estimated_redundant_bytes: redundant,
+                package: pkg.clone(),
+                repo_multiplicity: multiplicity,
+                estimated_bytes: est * multiplicity as u64,
             }
         })
         .collect();
 
-    // Sort by redundant bytes descending, then name for determinism
-    hot.sort_by(|a, b| {
-        b.estimated_redundant_bytes
-            .cmp(&a.estimated_redundant_bytes)
-            .then_with(|| a.name.cmp(&b.name))
+    hot_packages.sort_by(|a, b| {
+        b.estimated_bytes
+            .cmp(&a.estimated_bytes)
+            .then(a.package.name.cmp(&b.package.name))
     });
+    hot_packages.truncate(20);
 
-    hot.truncate(opts.hot_package_limit);
-    hot
-}
+    let (disk_used_pct, disk_free_bytes) = get_disk_stats();
 
-/// Estimate the per-repo cost of a single package by averaging the apportioned
-/// bytes across all repos that lock it.
-fn estimate_per_pkg_cost(repos: &[Repo], key: &PkgKey) -> u64 {
-    let mut total: u64 = 0;
-    let mut count: usize = 0;
-
-    for repo in repos {
-        let n = repo.locked_packages.len();
-        if n == 0 {
-            continue;
-        }
-        let has_pkg = repo.locked_packages.iter().any(|lp| {
-            lp.name == key.name && lp.version == key.version
-        });
-        if has_pkg {
-            total += repo.dep_build_bytes / (n as u64).max(1);
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        0
-    } else {
-        total / count as u64
+    DedupeResult {
+        total_target_bytes,
+        sum_dep_build_bytes,
+        estimated_union_bytes: estimated_union_bytes_global,
+        estimated_reclaimable_bytes,
+        toolchain_buckets,
+        hot_packages,
+        disk_used_pct,
+        disk_free_bytes,
     }
 }
 
-fn repo_to_report(repo: &Repo) -> RepoReport {
-    RepoReport {
-        path: repo.path.clone(),
-        name: repo.name.clone(),
-        toolchain: repo.toolchain.clone(),
-        target_bytes: repo.target_bytes,
-        dep_build_bytes: repo.dep_build_bytes,
-        incremental_bytes: repo.incremental_bytes,
-        age_days: repo.age_days,
-        locked_package_count: repo.locked_packages.len(),
-        warning: repo.warning.clone(),
-    }
-}
-
-/// Best-effort disk usage statistics.
-///
-/// We avoid adding libc or nix deps by shelling out to `df -P <path>`,
-/// which is always available on Linux. Failures return None gracefully.
-fn disk_stats(root: Option<&str>) -> (Option<f64>, Option<u64>) {
-    let path = root.map_or("/", |s| s);
-    parse_df_output(path)
-}
-
-/// Parse `df -P <path>` output to extract disk usage percentage and free bytes.
-fn parse_df_output(path: &str) -> (Option<f64>, Option<u64>) {
-    let output = std::process::Command::new("df")
-        .args(["-P", "--block-size=1", path])
+fn get_disk_stats() -> (Option<f64>, Option<u64>) {
+    let output = match std::process::Command::new("df")
+        .args(["-B1", "/"])
         .output()
-        .ok()?;
-
+    {
+        Ok(o) => o,
+        Err(_) => return (None, None),
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // df -P output looks like:
-    // Filesystem     1B-blocks     Used Available Use% Mounted on
-    // /dev/sda1     500000000 480000000  20000000  96% /
-    let data_line = stdout.lines().nth(1)?;
-    let fields: Vec<&str> = data_line.split_whitespace().collect();
-    // fields: [filesystem, 1B-blocks, used, available, use%, mountpoint]
-    if fields.len() < 5 {
-        return (None, None);
+    let line = match stdout.lines().nth(1) {
+        Some(l) => l,
+        None => return (None, None),
+    };
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() >= 5 {
+        let total: u64 = cols[1].parse().unwrap_or(0);
+        let available: u64 = cols[3].parse().unwrap_or(0);
+        let used_pct = if total > 0 {
+            Some((total - available) as f64 / total as f64 * 100.0)
+        } else {
+            None
+        };
+        (used_pct, Some(available))
+    } else {
+        (None, None)
     }
-    let free_bytes: u64 = fields.get(3)?.parse().ok()?;
-    let use_pct_str = fields.get(4)?.trim_end_matches('%');
-    let use_pct: f64 = use_pct_str.parse().ok()?;
-    (Some(use_pct), Some(free_bytes))
 }

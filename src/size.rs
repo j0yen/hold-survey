@@ -1,102 +1,106 @@
-//! Size measurement for `target/` directories.
-
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::Repo;
+use crate::discover::Repo;
 
-/// Measure the `target/` directory of a repo in-place.
-///
-/// Sets `target_bytes`, `dep_build_bytes`, `incremental_bytes`,
-/// `newest_mtime_secs`, and `age_days` on the repo.
-pub fn measure_target(repo: &mut Repo) {
-    let target = Path::new(&repo.path).join("target");
-    if !target.exists() {
-        return;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SizeData {
+    pub total_target_bytes: u64,
+    pub dep_build_bytes: u64,
+    pub incremental_bytes: u64,
+    pub newest_mtime_secs: Option<i64>,
+    pub age_days: Option<f64>,
+}
+
+pub type SizeMap = HashMap<PathBuf, SizeData>;
+
+pub fn measure_all(repos: &[Repo]) -> SizeMap {
+    let mut map = HashMap::new();
+    for repo in repos {
+        let data = measure_repo(&repo.path);
+        map.insert(repo.path.clone(), data);
+    }
+    map
+}
+
+fn measure_repo(repo_path: &Path) -> SizeData {
+    let target_dir = repo_path.join("target");
+    if !target_dir.exists() {
+        return SizeData {
+            total_target_bytes: 0,
+            dep_build_bytes: 0,
+            incremental_bytes: 0,
+            newest_mtime_secs: None,
+            age_days: None,
+        };
     }
 
-    let mut total: u64 = 0;
-    let mut dep_bytes: u64 = 0;
-    let mut inc_bytes: u64 = 0;
+    let mut total_target_bytes = 0u64;
+    let mut dep_build_bytes = 0u64;
+    let mut incremental_bytes = 0u64;
     let mut newest_mtime: Option<i64> = None;
 
-    for entry in WalkDir::new(&target)
+    for entry in WalkDir::new(&target_dir)
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
     {
-        let metadata = match entry.metadata() {
+        let meta = match entry.metadata() {
             Ok(m) => m,
             Err(_) => continue,
         };
+        let size = meta.len();
+        total_target_bytes += size;
 
-        if !metadata.is_file() {
-            continue;
-        }
-
-        let file_size = metadata.len();
-        total += file_size;
-
-        // Update newest mtime
-        if let Ok(mtime) = metadata.modified() {
+        if let Ok(mtime) = meta.modified() {
+            use std::time::UNIX_EPOCH;
             if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
-                #[allow(clippy::cast_possible_truncation)]
                 let secs = dur.as_secs() as i64;
-                match newest_mtime {
-                    None => newest_mtime = Some(secs),
-                    Some(prev) if secs > prev => newest_mtime = Some(secs),
-                    _ => {}
-                }
+                newest_mtime = Some(match newest_mtime {
+                    Some(prev) => prev.max(secs),
+                    None => secs,
+                });
             }
         }
 
-        // Classify by parent path segment
-        let path_str = entry.path().to_string_lossy();
-        if is_under_deps(&path_str, &target.to_string_lossy()) {
-            dep_bytes += file_size;
-        } else if is_under_incremental(&path_str, &target.to_string_lossy()) {
-            inc_bytes += file_size;
+        let path = entry.path();
+        let mut in_deps = false;
+        let mut in_incremental = false;
+        for comp in path.components() {
+            let name = comp.as_os_str();
+            if name == "deps" {
+                in_deps = true;
+            }
+            if name == "incremental" {
+                in_incremental = true;
+            }
+        }
+        if in_deps {
+            dep_build_bytes += size;
+        }
+        if in_incremental {
+            incremental_bytes += size;
         }
     }
 
-    repo.target_bytes = total;
-    repo.dep_build_bytes = dep_bytes;
-    repo.incremental_bytes = inc_bytes;
-    repo.newest_mtime_secs = newest_mtime;
+    let age_days = newest_mtime.map(|mtime| {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(mtime);
+        let diff_secs = (now - mtime).max(0);
+        diff_secs as f64 / 86400.0
+    });
 
-    // Compute age_days relative to now
-    if let Some(newest) = newest_mtime {
-        if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            #[allow(clippy::cast_possible_truncation)]
-            let now_secs = now.as_secs() as i64;
-            let delta = now_secs.saturating_sub(newest);
-            #[allow(clippy::cast_precision_loss)]
-            let days = delta as f64 / 86_400.0;
-            repo.age_days = Some(days);
-        }
+    SizeData {
+        total_target_bytes,
+        dep_build_bytes,
+        incremental_bytes,
+        newest_mtime_secs: newest_mtime,
+        age_days,
     }
-}
-
-/// Returns true if `path_str` is under a `target/*/deps` directory.
-fn is_under_deps(path_str: &str, target_prefix: &str) -> bool {
-    // We look for target/<something>/deps/ in the path
-    let rel = path_str.strip_prefix(target_prefix).unwrap_or(path_str);
-    // rel should start with / then profile name then /deps/
-    is_under_segment(rel, "deps")
-}
-
-/// Returns true if `path_str` is under a `target/*/incremental` directory.
-fn is_under_incremental(path_str: &str, target_prefix: &str) -> bool {
-    let rel = path_str.strip_prefix(target_prefix).unwrap_or(path_str);
-    is_under_segment(rel, "incremental")
-}
-
-/// Check if a relative path (starting from inside target/) has a segment equal to `seg`
-/// at depth 2 (i.e., `/<profile>/<seg>/...`).
-fn is_under_segment(rel: &str, seg: &str) -> bool {
-    // rel = "/<profile>/deps/..." or "/debug/deps/..."
-    let parts: Vec<&str> = rel.trim_start_matches('/').splitn(3, '/').collect();
-    parts.get(1).map_or(false, |s| *s == seg)
 }

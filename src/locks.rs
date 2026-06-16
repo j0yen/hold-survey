@@ -1,39 +1,79 @@
-//! Cargo.lock analysis: compute per-package multiplicity across the fleet.
-
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-use crate::{LockedPackage, Repo};
+use crate::discover::Repo;
 
-/// (name, version) pair — source is ignored for multiplicity since we treat
-/// different versions as different packages.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PkgKey {
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+pub struct Package {
     pub name: String,
     pub version: String,
+    pub source: Option<String>,
 }
 
-impl From<&LockedPackage> for PkgKey {
-    fn from(p: &LockedPackage) -> Self {
-        Self {
-            name: p.name.clone(),
-            version: p.version.clone(),
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockData {
+    pub packages: Vec<Package>,
+    pub warning: Option<String>,
 }
 
-/// For each (name, version) package, count how many repos lock it.
-pub fn package_multiplicity(repos: &[Repo]) -> HashMap<PkgKey, usize> {
-    let mut map: HashMap<PkgKey, usize> = HashMap::new();
+pub type LockMap = HashMap<PathBuf, LockData>;
+
+pub fn parse_all(repos: &[Repo]) -> LockMap {
+    let mut map = HashMap::new();
     for repo in repos {
-        // Collect distinct packages for THIS repo (dedup within the same repo)
-        let mut seen_in_repo: std::collections::HashSet<PkgKey> =
-            std::collections::HashSet::new();
-        for pkg in &repo.locked_packages {
-            let key = PkgKey::from(pkg);
-            if seen_in_repo.insert(key.clone()) {
-                *map.entry(key).or_insert(0) += 1;
-            }
-        }
+        let lock_path = repo.path.join("Cargo.lock");
+        let data = parse_lock(&lock_path);
+        map.insert(repo.path.clone(), data);
     }
     map
+}
+
+fn parse_lock(path: &Path) -> LockData {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            return LockData {
+                packages: vec![],
+                warning: Some(format!("Cannot read {}: {}", path.display(), e)),
+            };
+        }
+    };
+
+    let val: toml::Value = match toml::from_str(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            return LockData {
+                packages: vec![],
+                warning: Some(format!("Cannot parse {}: {}", path.display(), e)),
+            };
+        }
+    };
+
+    let pkgs = val
+        .get("package")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let name = entry.get("name")?.as_str()?.to_string();
+                    let version = entry.get("version")?.as_str()?.to_string();
+                    let source = entry
+                        .get("source")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string());
+                    Some(Package {
+                        name,
+                        version,
+                        source,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    LockData {
+        packages: pkgs,
+        warning: None,
+    }
 }
