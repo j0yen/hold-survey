@@ -1,0 +1,118 @@
+{
+  "schema": "autobuilder.intent_card.v1",
+  "prd_source": "/home/jsy/wintermute/autobuilder/PRD-hold-survey.md",
+  "intent_slug": "hold-survey",
+  "root_motivation": "Turn the anecdote 'a shared Cargo target would save a lot of disk' into a measured byte figure, so hold-anchor can flip the shared-target switch against a real number rather than a hope. The laptop is 97% full; the measurement layer is the trust anchor for all hold-fleet decisions.",
+  "user_persona": "Joe Yen, running wintermute on a single Arch Linux laptop, 97% disk usage, 214G in Rust target/ dirs. Runs hold-survey once manually and in CI to get a baseline before enabling hold-anchor.",
+  "unfakeable_metric": {
+    "name": "acceptance_tests_passing_count",
+    "lower_is_better": false,
+    "harness_command": "bash scripts/run-metrics.sh",
+    "target": 8
+  },
+  "acceptance_criteria": [
+    {
+      "id": "AC1",
+      "level": "MUST",
+      "description": "hold-survey --help lists --root, --format, --scanned-at; exits 0.",
+      "test": "tests/acceptance_ac1.rs"
+    },
+    {
+      "id": "AC2",
+      "level": "MUST",
+      "description": "Against a fixture tree of >=3 fake repos (each with Cargo.toml + Cargo.lock + target/debug/deps of known size) with overlapping locked packages, the JSON summary.estimated_reclaimable_bytes > 0 and equals sum_dep_build_bytes - estimated_union_bytes.",
+      "test": "tests/acceptance_ac2.rs"
+    },
+    {
+      "id": "AC3",
+      "level": "MUST",
+      "description": "A package locked in all fixture repos appears in hot_packages with repo_multiplicity equal to the repo count.",
+      "test": "tests/acceptance_ac3.rs"
+    },
+    {
+      "id": "AC4",
+      "level": "MUST",
+      "description": "repos[].toolchain reflects a fixture rust-toolchain.toml; repos with differing toolchains land in distinct summary.toolchain_buckets and their dep bytes are NOT deduplicated against each other.",
+      "test": "tests/acceptance_ac4.rs"
+    },
+    {
+      "id": "AC5",
+      "level": "MUST",
+      "description": "The tool writes no files and modifies no config (fixture-tree checksum is unchanged after a run).",
+      "test": "tests/acceptance_ac5.rs"
+    },
+    {
+      "id": "AC6",
+      "level": "MUST",
+      "description": "With --scanned-at fixed, output is byte-identical across two runs (deterministic; no wall-clock).",
+      "test": "tests/acceptance_ac6.rs"
+    },
+    {
+      "id": "AC7",
+      "level": "MUST",
+      "description": "--format table prints the headline 'sum -> union (reclaimable)' line and top-10 hot_packages; exits 0.",
+      "test": "tests/acceptance_ac7.rs"
+    },
+    {
+      "id": "AC8",
+      "level": "MUST",
+      "description": "Missing/unparseable Cargo.lock in one repo is reported in a warnings array and does not abort the scan of the others.",
+      "test": "tests/acceptance_ac8.rs"
+    }
+  ],
+  "scope": [
+    "Walk repos under configured root dirs (default ~/wintermute)",
+    "Parse each repo's Cargo.lock and collect (name, version, source) package sets",
+    "Size each repo's target/ and target/*/deps and target/*/incremental",
+    "Compute per-toolchain-bucket sum-of-dep-builds vs deduplicated union estimate",
+    "Emit JSON (default) or table (--format table) report to stdout",
+    "Support --root (repeatable), --format, --scanned-at flags"
+  ],
+  "non_goals": [
+    "Does not delete, move, or modify any files",
+    "Does not configure Cargo or CARGO_TARGET_DIR",
+    "Does not produce an exact union (that requires a real shared build)",
+    "Does not instrument live cargo invocations (ctrace concurrency module is best-effort/optional)",
+    "Does not handle non-Rust build artifact types (node_modules, .venv — ballast-survey owns those)",
+    "Does not modify hold-anchor config or any system state"
+  ],
+  "hard_constraints": {
+    "rust_edition": "2024",
+    "target_kind": "cli",
+    "deny_unsafe": true,
+    "max_deps": 8,
+    "msrv": "1.85",
+    "additional": {
+      "no_network": true,
+      "no_file_writes": true
+    }
+  },
+  "five_whys_trace": [
+    {
+      "why": 1,
+      "q": "Why do we need hold-survey?",
+      "a": "The laptop is 97% full. 214G is Rust target/ dirs. Nobody has measured how much is redundant compilation of shared deps."
+    },
+    {
+      "why": 2,
+      "q": "Why not just run ballast-survey or delete old targets?",
+      "a": "ballast-survey inventories fossils (dead/old targets safe to delete). It does not measure the savings from SHARING live builds across repos — a different and additive question."
+    },
+    {
+      "why": 3,
+      "q": "Why measure before sharing?",
+      "a": "hold-anchor will flip CARGO_TARGET_DIR to a shared location. That change has lock-contention and build-incompatibility risks. Doing it without a byte figure is flying blind."
+    }
+  ],
+  "ambiguities_resolved": [
+    {
+      "question": "Should the union estimate bucket by toolchain (1.85 vs 1.88 artifacts are incompatible)?",
+      "resolution": "Yes. AC4 requires distinct toolchain_buckets with no cross-toolchain dedup. This is labeled as an estimate throughout."
+    },
+    {
+      "question": "What counts as a 'repo' for discovery?",
+      "resolution": "Any directory containing Cargo.toml under the configured roots. Workspace members (sub-crates) count as separate repos if they have their own target/."
+    }
+  ],
+  "created_at": "2026-06-16T18:00:00Z"
+}
